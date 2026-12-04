@@ -16,11 +16,13 @@ import re
 import secrets
 import subprocess
 import sys
+import html
 import tempfile
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime, parsedate
 from pathlib import Path
 from zoneinfo import ZoneInfo
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from xml.sax.saxutils import escape
 
 import boto3
@@ -118,18 +120,71 @@ SAVED_ARTICLES = Path("data/articles.json")
 KEEP_DAYS = 35
 
 
+# The site files division stories (NJCAA, NAIA, NCWA, ...) under their own sections, which
+# don't appear in the "general" feed, so read every section's feed. Override with
+# SITE_RSS_SECTIONS="general d1men ..." if the site adds or renames sections.
+FEED_SECTIONS = os.getenv("SITE_RSS_SECTIONS", "general d1men d2men d3men ncaaw naiam naiaw "
+                          "njcaam njcaaw ncwam ncwaw cccaam cccaaw").split()
+FULL_TEXT_DAYS = 10      # fetch full article text for stories this recent
+FULL_TEXT_CHARS = 12000  # ranking stories carry long tables
+
+
+def feed_urls():
+    parts = urlsplit(SITE_RSS_URL)
+    query = dict(parse_qsl(parts.query))
+    if "path" not in query:
+        return [SITE_RSS_URL]
+    return [urlunsplit(parts._replace(query=urlencode({**query, "path": section})))
+            for section in FEED_SECTIONS]
+
+
 def feed_articles():
-    articles = []
-    for e in feedparser.parse(SITE_RSS_URL).entries:
-        published = published_at(e)
-        if not published or not e.get("link"):
+    """Every section feed's items (summaries only; see add_full_text), one per link."""
+    articles = {}
+    for url in feed_urls():
+        feed = feedparser.parse(url)
+        if feed.get("bozo") and not feed.entries:
+            print(f"WARNING: couldn't read feed {url}: {feed.get('bozo_exception')}")
+        for e in feed.entries:
+            published = published_at(e)
+            if not published or not e.get("link") or e["link"] in articles:
+                continue
+            body = e.content[0].value if e.get("content") else e.get("summary", "")
+            body = re.sub(r"<[^>]+>", " ", body)
+            body = re.sub(r"\s+", " ", body).strip()[:FULL_TEXT_CHARS]
+            articles[e["link"]] = {"title": e.get("title", ""), "link": e["link"],
+                                   "published": published.isoformat(), "body": body}
+    return list(articles.values())
+
+
+def full_text(link):
+    """The whole story from the article's print-friendly page (the feeds carry only a summary)."""
+    url = f"{link}{'&' if '?' in link else '?'}print=true"
+    r = requests.get(url, timeout=30, headers={"User-Agent": "Mozilla/5.0 (NWCA Wrap podcast)"})
+    r.raise_for_status()
+    t = re.sub(r"(?is)<(script|style|head)[^>]*>.*?</\1>", " ", r.text)
+    t = re.sub(r"(?i)<br\s*/?>|</p>|</tr>|</h\d>|</li>|</div>", "\n", t)
+    t = html.unescape(re.sub(r"<[^>]+>", " ", t))
+    lines = [re.sub(r"[ \t\xa0]+", " ", line).strip() for line in t.splitlines()]
+    lines = [line for line in lines if line and not line.startswith("Copyright ©")
+             and line not in ("National Wrestling Coaches Association", "Print Friendly Version")]
+    return "\n".join(lines)[:FULL_TEXT_CHARS]
+
+
+def add_full_text(articles):
+    """Swap each recent article's feed summary for its full text, once (marked "full")."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=FULL_TEXT_DAYS)
+    for a in articles:
+        if a.get("full") or datetime.fromisoformat(a["published"]) < cutoff:
             continue
-        body = e.content[0].value if e.get("content") else e.get("summary", "")
-        body = re.sub(r"<[^>]+>", " ", body)
-        body = re.sub(r"\s+", " ", body).strip()[:6000]
-        articles.append({"title": e.get("title", ""), "link": e["link"],
-                         "published": published.isoformat(), "body": body})
-    return articles
+        try:
+            text = full_text(a["link"])
+        except requests.RequestException as err:
+            print(f"WARNING: couldn't fetch full text of {a['title']} ({err}); using the summary.")
+            continue
+        if len(text) > len(a["body"]):
+            a["body"], a["full"] = text, True
+            print(f"Full text ({len(text)} chars): {a['title']}")
 
 
 def load_saved():
@@ -145,6 +200,7 @@ def collect():
     for a in new:
         saved[a["link"]] = a
         print(f"Saved: {a['title']}")
+    add_full_text(saved.values())
     kept = sorted(saved.values(), key=lambda a: a["published"], reverse=True)
     SAVED_ARTICLES.parent.mkdir(exist_ok=True)
     SAVED_ARTICLES.write_text(json.dumps(kept, indent=2, ensure_ascii=False) + "\n")
@@ -158,7 +214,9 @@ def fetch_articles():
     # Manual runs can leave out articles: SKIP_ARTICLES="phrase one; phrase two" matches titles or links.
     skip_terms = [t.strip() for t in os.getenv("SKIP_ARTICLES", "").split(";") if t.strip()]
     pool = {a["link"]: a for a in load_saved()}
-    pool.update({a["link"]: a for a in feed_articles()})  # live feed wins for anything edited
+    for a in feed_articles():  # live feed wins for anything edited, but keep saved full text
+        saved = pool.get(a["link"])
+        pool[a["link"]] = saved if saved and saved.get("full") and saved["title"] == a["title"] else a
     articles = []
     for a in sorted(pool.values(), key=lambda a: a["published"], reverse=True):
         published = datetime.fromisoformat(a["published"])
@@ -170,9 +228,11 @@ def fetch_articles():
         if any(term.lower() in f'{a["title"]} {a["link"]}'.lower() for term in skip_terms):
             print(f"Skipping (left out for this run): {a['title']}")
             continue
-        articles.append({"title": a["title"], "link": a["link"],
-                         "date": published.strftime("%B %d"), "body": a["body"]})
-    return articles
+        articles.append(a)
+    add_full_text(articles)
+    return [{"title": a["title"], "link": a["link"],
+             "date": datetime.fromisoformat(a["published"]).strftime("%B %d"), "body": a["body"]}
+            for a in articles]
 
 
 # ---------- 2. Write the episode script with Claude ----------

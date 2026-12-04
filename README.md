@@ -23,6 +23,12 @@ The site's RSS feed only lists its 10 newest posts, so **Collect Articles** runs
 every new article to `data/articles.json` (kept 35 days). The Friday build uses those saved articles
 plus the live feed, and skips any story that already aired in an earlier episode.
 
+The site files division stories (NJCAA, NAIA, NCWA, 3C2A, NCAA divisions) under their own sections,
+which don't show up in the general feed, so both read every section's feed (`FEED_SECTIONS` in
+`news_wrap.py`; override with a `SITE_RSS_SECTIONS` variable if the site adds a section). The feeds
+carry only a one-line summary, so each recent article's full text is read from its print-friendly
+page and saved with it.
+
 ## Reviewing an episode
 By about 2:35pm CT (2:50pm if the backup run is needed) an email arrives at nnaasz@nwca.cc from
 wrap@nwcatech.org with a **Listen to the preview** button, an **Approve or reject** button, the
