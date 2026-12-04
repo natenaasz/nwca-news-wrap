@@ -311,8 +311,8 @@ def term_pattern(term):
     forms the script uses ("N-J-C-A-A", "Three-C-Two-A"); any other key matches as a whole word."""
     if re.fullmatch(r"[A-Z0-9]{2,}", term):
         parts = [rf"(?:{c}|{DIGIT_WORDS[int(c)]})" if c.isdigit() else c for c in term]
-        return re.compile(r"(?<![\w-])" + r"[-. ]?".join(parts) + r"(?![\w-])", re.IGNORECASE)
-    return re.compile(rf"(?<![\w-]){re.escape(term)}(?![\w-])")
+        return re.compile(r"(?<![\w\[-])" + r"[-. ]?".join(parts) + r"(?![\w\]-])", re.IGNORECASE)
+    return re.compile(rf"(?<![\w\[-]){re.escape(term)}(?![\w\]-])")  # [..] = already marked up
 
 
 def kokoro_phonemes(word, ipa):
@@ -356,14 +356,17 @@ def mark_live(text):
 
 def apply_pronunciations(text, kokoro=None):
     """pronunciations.json maps a word to either a respelling ("Naasz": "Nahz") or
-    {"say": respelling, "ipa": Kokoro phonemes}. Kokoro gets the exact phonemes where given;
-    other voices get the respelling."""
+    {"say": respelling, "ipa": Kokoro phonemes, "kokoro": text for Kokoro}. Kokoro gets its own
+    text where given (it can carry phoneme markup and pauses), else the exact phonemes; other
+    voices get the respelling."""
     kokoro = TTS_PROVIDER == "kokoro" if kokoro is None else kokoro
     if PRONUNCIATIONS.exists():
         for word, spoken in json.loads(PRONUNCIATIONS.read_text()).items():
             if isinstance(spoken, str):
                 spoken = {"say": spoken}
-            if kokoro and spoken.get("ipa"):
+            if kokoro and spoken.get("kokoro"):
+                text = term_pattern(word).sub(lambda m: spoken["kokoro"], text)
+            elif kokoro and spoken.get("ipa"):
                 text = term_pattern(word).sub(lambda m: kokoro_phonemes(m.group(0), spoken["ipa"]), text)
             elif spoken.get("say"):
                 text = term_pattern(word).sub(lambda m: spoken["say"], text)

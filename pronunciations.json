@@ -1,7 +1,7 @@
 {
-  "nwcaonline.com": "N-W-C-A online dot com",
-  "NWCAonline.com": "N-W-C-A online dot com",
-  "nwcaonline": "N-W-C-A online",
+  "nwcaonline.com": {"say": "N-W-C-A online dot com", "kokoro": "[N-W-C-A](/ˈɛn dˈʌbᵊlju sˈi ˈA/), online, dot com"},
+  "NWCAonline.com": {"say": "N-W-C-A online dot com", "kokoro": "[N-W-C-A](/ˈɛn dˈʌbᵊlju sˈi ˈA/), online, dot com"},
+  "nwcaonline": {"say": "N-W-C-A online", "kokoro": "[N-W-C-A](/ˈɛn dˈʌbᵊlju sˈi ˈA/), online"},
   "NWCA": {"say": "N-W-C-A", "ipa": "ˌɛndˌʌbᵊljusˌiˈA"},
   "NJCAA": {"say": "N-J-C double-A", "ipa": "ˌɛnʤˌAsˌidˌʌbᵊlˈA"},
   "NAIA": {"say": "N-A-I-A", "ipa": "ˌɛnˌAˌIˈA"},
