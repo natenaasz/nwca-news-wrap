@@ -354,7 +354,7 @@ def mark_live(text):
     return text
 
 
-def apply_pronunciations(text, kokoro=None):
+def apply_pronunciations(text, kokoro=None, guide=None):
     """pronunciations.json maps a word to either a respelling ("Naasz": "Nahz") or
     {"say": respelling, "ipa": Kokoro phonemes, "kokoro": text for Kokoro}. Kokoro gets its own
     text where given (it can carry phoneme markup and pauses), else the exact phonemes; other
@@ -371,8 +371,96 @@ def apply_pronunciations(text, kokoro=None):
             elif spoken.get("say"):
                 text = term_pattern(word).sub(lambda m: spoken["say"], text)
     if kokoro:
+        for word, entry in (guide or {}).items():  # this week's name guide (see name_guide)
+            text = term_pattern(word).sub(lambda m: kokoro_phonemes(m.group(0), entry["ipa"]), text)
         text = mark_live(text)
     return text
+
+
+# ---------- Name guide ----------
+# Kokoro's dictionary lacks many names (Shvartsman, Clackamas, even Ethan), and its fallback
+# guesses them by spelling rules. Before voicing, Claude gives the usual US pronunciation of each
+# unknown word in Kokoro's phoneme notation. pronunciations.json still wins for anything it lists.
+NAME_GUIDE_PROMPT = """You are a pronunciation guide for an American sports podcast about college wrestling.
+For each word, give how a knowledgeable American sportscaster would say it, using the sentence for
+context (a person's first or last name, a school, a town). Use the most common US pronunciation of
+the name; for a school or place, the local one.
+
+Return ONLY a JSON object, no markdown: {"Word": {"say": "KAY-lib", "ipa": "kˈAlɪb", "sure": true}, ...}
+- "say": a plain respelling with the stressed syllable in capitals.
+- "ipa": Kokoro phoneme notation, which is American IPA with these rules:
+  diphthongs are single capital letters: A as in day, I as in my, O as in go, W as in now, Y as in boy;
+  ʤ as in jam, ʧ as in chin, ɹ for r, ɡ for g, ᵊ for a weak schwa before l or n (bottle = bˈɑɾᵊl);
+  put ˈ (main stress) or ˌ (secondary stress) DIRECTLY BEFORE THE STRESSED VOWEL, not before the syllable;
+  no spaces, dots, slashes or length marks.
+  Examples: Caleb kˈAlɪb, Lehigh lˈihˌI, Mercyhurst mˈɜɹsihˌɜɹst, Theraworx θˈɛɹəwˌɜɹks,
+  Shvartsman ʃvˈɑɹtsmən, Ducato dukˈɑɾO, Umpqua ˈʌmpkwɑ, Naasz nˈɑz.
+- "sure": false if the name is rare or you are guessing between pronunciations.
+Include every word given, spelled exactly as given."""
+
+IPA_FIXES = [("d͡ʒ", "ʤ"), ("t͡ʃ", "ʧ"), ("dʒ", "ʤ"), ("tʃ", "ʧ"), ("eɪ", "A"), ("aɪ", "I"),
+             ("oʊ", "O"), ("əʊ", "O"), ("aʊ", "W"), ("ɔɪ", "Y"), ("ɚ", "əɹ"), ("ɝ", "ɜɹ"), ("r", "ɹ"),
+             ("g", "ɡ"), ("ɫ", "l"), ("ɒ", "ɑ"), ("e", "A"), ("o", "O"), ("a", "ɑ"), ("y", "j"),
+             ("ː", ""), ("ˑ", ""), (".", ""), ("/", ""), (" ", "")]
+KOKORO_VOWELS = set("AIOWYæɑɔəɛɜɪʊʌiuᵊᵻ")
+
+
+def kokoro_ipa(ipa):
+    """Coerce common IPA habits into Kokoro's notation and move each stress mark to just before
+    its vowel. Returns None if anything outside Kokoro's American symbol set is left."""
+    from misaki.en import US_VOCAB
+    for a, b in IPA_FIXES:
+        ipa = ipa.replace(a, b)
+    out, pending = [], ""
+    for ch in ipa:
+        if ch in "ˈˌ":
+            pending = ch
+        elif ch in KOKORO_VOWELS and pending:
+            out += [pending, ch]
+            pending = ""
+        else:
+            out.append(ch)
+    ipa = "".join(out)
+    return ipa if ipa and set(ipa) <= US_VOCAB and set(ipa) & KOKORO_VOWELS else None
+
+
+def unknown_words(script):
+    """Capitalized words Kokoro's dictionary doesn't know, with a sentence each for context."""
+    from misaki import en
+    g2p = en.G2P(trf=False, british=False, fallback=None)
+    listed = ({k.lower().rstrip(".") for k in json.loads(PRONUNCIATIONS.read_text())}
+              if PRONUNCIATIONS.exists() else set())
+    found = {}
+    for sentence in re.split(r"(?<=[.!?])\s+", script):
+        for word in re.findall(r"(?<![\w-])[A-Z][a-z]+(?:[A-Z][a-z]+)*(?![\w-])", sentence):
+            if word in found or word.lower() in listed:
+                continue
+            if "❓" in g2p(word)[0]:
+                found[word] = sentence.strip()
+    return found
+
+
+def name_guide(script):
+    """{word: {"say", "ipa", "sure"}} for this script's unknown words; {} if anything goes wrong."""
+    try:
+        words = unknown_words(script)
+        if not words:
+            return {}
+        listing = "\n".join(f"{w}: {s}" for w, s in words.items())
+        raw = ask_claude(NAME_GUIDE_PROMPT, listing, 8000)
+        reply = json.loads(re.sub(r"```(json)?", "", raw).strip())
+        guide = {}
+        for word, entry in reply.items():
+            ipa = kokoro_ipa(str(entry.get("ipa", ""))) if isinstance(entry, dict) else None
+            if word in words and ipa:
+                guide[word] = {"say": str(entry.get("say", "")), "ipa": ipa, "sure": entry.get("sure") is not False}
+            elif word in words:
+                print(f"Name guide: no usable phonemes for {word} ({entry}); the voice will guess.")
+        print(f"Name guide: {len(guide)} of {len(words)} unknown words")
+        return guide
+    except Exception as err:  # never hold up the episode over the name guide
+        print(f"WARNING: name guide failed ({err}); the voice will guess unknown names.")
+        return {}
 
 
 # ---------- 3. Text-to-speech ----------
@@ -430,13 +518,13 @@ def tts_chunk(text, path):
     Path(path).write_bytes(r.content)
 
 
-def synthesize(script, out_mp3):
+def synthesize(script, out_mp3, guide=None):
     limit = 4500 if TTS_PROVIDER == "elevenlabs" else 4000
     tmp = Path(tempfile.mkdtemp())
     parts = []
     if INTRO_MP3.exists():
         parts.append(INTRO_MP3.resolve())
-    for i, c in enumerate(chunk_text(apply_pronunciations(script), limit)):
+    for i, c in enumerate(chunk_text(apply_pronunciations(script, guide=guide), limit)):
         p = tmp / f"part{i:03d}.mp3"
         tts_chunk(c, p)
         parts.append(p)
@@ -469,9 +557,12 @@ def build():
     script, info = write_script(articles)
     (OUT / "script.txt").write_text(script)
 
+    guide = name_guide(script) if TTS_PROVIDER == "kokoro" else {}
+    (OUT / "names.json").write_text(json.dumps(guide, indent=2, ensure_ascii=False))
+
     slug = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     mp3 = OUT / f"{slug}.mp3"
-    synthesize(script, mp3)
+    synthesize(script, mp3, guide)
 
     episode = {
         "slug": slug,
@@ -572,6 +663,11 @@ def review():
                       "", "```", (OUT / "social.txt").read_text(), "```"]
         else:
             lines += ["", "_The social media post couldn't be written this week; see the build log._"]
+        names = names_to_check()
+        if names:
+            lines += ["", "## Names the voice was taught this week",
+                      "Hear one that's wrong? Add it to `pronunciations.json` (or ask Claude to); that always wins.", ""]
+            lines += [f"- {'❓ ' if not n['sure'] else ''}**{w}**: {n['say']}" for w, n in names]
         lines += ["", "<details><summary><b>Script</b></summary>", "",
                   (OUT / "script.txt").read_text(), "", "</details>"]
     page = "\n".join(lines) + "\n"
@@ -585,6 +681,13 @@ def review():
 
 def run_url():
     return f"{os.getenv('GITHUB_SERVER_URL', 'https://github.com')}/{os.getenv('GITHUB_REPOSITORY', '')}/actions/runs/{os.getenv('GITHUB_RUN_ID', '')}"
+
+
+def names_to_check():
+    """This week's name guide, least certain first, as [(word, entry)]."""
+    path = OUT / "names.json"
+    names = json.loads(path.read_text()) if path.exists() else {}
+    return sorted(names.items(), key=lambda kv: (kv[1]["sure"], kv[0].lower()))
 
 
 def preview_email(failed=False):
@@ -609,11 +712,15 @@ def preview_email(failed=False):
     length = "%d:%02d" % divmod(ep["duration"], 60)
     approve = "On the run page, click Review deployments, check podcast, then Approve and deploy (signed in to GitHub as natenaasz)."
     paste = f"Paste the Spotify episode link where it says {LINK_PLACEHOLDER} once Spotify publishes the episode."
+    names = names_to_check()
+    fix_names = "Hear one that's wrong? Ask Claude to add it to pronunciations.json; that always wins."
 
     text = "\n".join([
         ep["title"], "", f"Listen to the preview ({length}): {listen}", f"Approve or reject: {run_url()}", approve, "",
         ep["summary"], "", "STORIES", *[f"- {l['title']}: {l['link']}" for l in ep["links"]], "",
         "SOCIAL MEDIA POST", paste, "", social or "(The social post couldn't be written this week; see the run log.)", "",
+        *(["NAMES THE VOICE WAS TAUGHT (? = not sure)", fix_names,
+           *[f"- {'? ' if not n['sure'] else ''}{w}: {n['say']}" for w, n in names], ""] if names else []),
         "SCRIPT", "", script])
     html = "".join([
         '<div style="font-family:-apple-system,Segoe UI,Arial,sans-serif;font-size:15px;line-height:1.5;color:#1f2328;max-width:640px">',
@@ -625,6 +732,9 @@ def preview_email(failed=False):
         "<h3>Social media post</h3>", f'<p style="color:#59636e;font-size:13px">{h(paste)}</p>',
         f'<pre style="white-space:pre-wrap;font-family:inherit;background:#f6f8fa;padding:12px;border-radius:6px">{h(social)}</pre>'
         if social else "<p><i>The social post couldn't be written this week; see the run log.</i></p>",
+        *(["<h3>Names the voice was taught</h3>", f'<p style="color:#59636e;font-size:13px">{h(fix_names)} ❓ = not sure.</p><ul>',
+           *[f"<li>{'❓ ' if not n['sure'] else ''}<b>{h(w)}</b>: {h(n['say'])}</li>" for w, n in names], "</ul>"]
+          if names else []),
         "<h3>Script</h3>", *[f"<p>{h(p)}</p>" for p in script.split("\n\n")], "</div>"])
     return f"🎙️ Ready to review: {ep['title']}", text, html
 

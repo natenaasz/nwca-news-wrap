@@ -52,6 +52,8 @@ stays on as a fallback and skips itself once an episode has been built.
 
 ## Optional
 - `assets/intro.mp3` / `assets/outro.mp3` get stitched on automatically if present.
+- Each build, Claude gives the usual US pronunciation of every name the voice's dictionary doesn't know
+  (the "name guide"); the review email lists them, ❓ marking guesses.
 - Add names to `pronunciations.json` when the voice mispronounces them. A plain entry is a respelling
   (`"Lehigh": "Lee-high"`). For exact control with Kokoro, give phonemes too:
   `"Theraworx": {"say": "Thair-uh-works", "ipa": "θˈɛɹəwˌɜɹks"}`. An all-caps key such as `NJCAA` also
